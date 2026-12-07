@@ -1,0 +1,6 @@
+requests
+pandas
+lxml
+matplotlib
+pillow
+edge-tts
