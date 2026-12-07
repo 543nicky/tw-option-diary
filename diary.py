@@ -65,7 +65,16 @@ def taifex_csv(path, data):
     df.columns = [str(c).strip() for c in df.columns]
     for c in df.columns:
         df[c] = df[c].astype(str).str.strip()
+        if "日期" in c:
+            df[c] = pd.to_datetime(df[c], errors="coerce").dt.strftime("%Y/%m/%d")
+    print(f"[{path}] {len(df)} 列；欄位：{list(df.columns)[:6]}…；日期：{sorted(set(df.iloc[:, 0]))[-3:] if len(df) else '無'}")
     return df
+
+
+def first(df, what):
+    if len(df) == 0:
+        raise LookupError(f"找不到資料：{what}")
+    return df.iloc[0]
 
 
 def fmt(d):
@@ -86,7 +95,7 @@ def fetch_real(day: dt.date):
     if fmt(day) not in days:
         return None  # 休市或資料尚未公布
     prev_day = [x for x in days if x < fmt(day)][-1]
-    today_f = fut[fut[c_date] == fmt(day)].sort_values(c_m).iloc[0]
+    today_f = first(fut[fut[c_date] == fmt(day)].sort_values(c_m), "台指期今日")
     d["fut_close"] = _num(today_f[_col(fut, "收盤價")])
     d["fut_chg"] = _num(today_f[_col(fut, "漲跌價")])
     d["prev_day"] = prev_day
@@ -123,32 +132,56 @@ def fetch_real(day: dt.date):
 
     d["oi_today"], d["oi_prev"] = oi_table(fmt(day)), oi_table(prev_day)
 
-    # 三大法人：台指期
+    # 以下各段抓不到就記錄錯誤並用「未取得」
+    d.update({"fi_fut_net": None, "fi_fut_net_prev": None, "fi_call_lots": None, "fi_call_yi": None,
+              "fi_put_lots": None, "fi_put_yi": None, "pc": None, "pc_prev": None})
+    try:
+        _inst(d, day, prev_day, q)
+    except Exception as e:
+        print("外資期貨資料失敗：", repr(e))
+    try:
+        _cp(d, day, q)
+    except Exception as e:
+        print("外資選擇權資料失敗：", repr(e))
+    try:
+        _pc(d, day, prev_day, q)
+    except Exception as e:
+        print("P/C 比資料失敗：", repr(e))
+    _vix(d, day)
+    return d
+
+
+def _inst(d, day, prev_day, q):
     inst = taifex_csv("/cht/3/futContractsDateDown", {"commodityId": "TXF", **q})
     i_date, i_who = _col(inst, "日期"), _col(inst, "身份")
     i_net = _col(inst, "多空未平倉口數淨額")
     f = inst[inst[i_who].str.contains("外資")]
-    d["fi_fut_net"] = _num(f[f[i_date] == fmt(day)][i_net].iloc[0])
-    d["fi_fut_net_prev"] = _num(f[f[i_date] == prev_day][i_net].iloc[0])
+    d["fi_fut_net"] = _num(first(f[f[i_date] == fmt(day)], "外資期貨今日")[i_net])
+    d["fi_fut_net_prev"] = _num(first(f[f[i_date] == prev_day], "外資期貨前日")[i_net])
 
-    # 三大法人：選擇權買賣權
+
+def _cp(d, day, q):
     cp = taifex_csv("/cht/3/callsAndPutsDateDown", {"commodityId": "TXO", **q})
     c_date, c_who, c_side = _col(cp, "日期"), _col(cp, "身份"), _col(cp, "買賣權")
     c_lots, c_amt = _col(cp, "未平倉口數買賣淨額"), _col(cp, "未平倉契約金額買賣淨額")
     g = cp[(cp[c_date] == fmt(day)) & cp[c_who].str.contains("外資")]
     for side, key in (("買權", "call"), ("賣權", "put")):
-        row = g[g[c_side].str.contains(side)].iloc[0]
+        row = first(g[g[c_side].str.contains(side)], f"外資{side}")
         d[f"fi_{key}_lots"] = _num(row[c_lots])
         d[f"fi_{key}_yi"] = (_num(row[c_amt]) or 0) / 1e5  # 千元 → 億元
 
-    # P/C 比
+
+
+def _pc(d, day, prev_day, q):
     pc = taifex_csv("/cht/3/pcRatioDown", q)
     p_date, p_oi = _col(pc, "日期"), _col(pc, "未平倉量比率")
-    d["pc"] = _num(pc[pc[p_date] == fmt(day)][p_oi].iloc[0])
+    d["pc"] = _num(first(pc[pc[p_date] == fmt(day)], "P/C 今日")[p_oi])
     prev = pc[pc[p_date] == prev_day]
     d["pc_prev"] = _num(prev[p_oi].iloc[0]) if len(prev) else None
 
-    # 台指 VIX（抓不到就略過）
+
+
+def _vix(d, day):
     d["vix"] = None
     try:
         html = requests.get(TAIFEX + "/cht/7/vixDaily3MNew", headers=UA, timeout=60).text
@@ -160,7 +193,6 @@ def fetch_real(day: dt.date):
                 break
     except Exception as e:  # noqa
         print("VIX 抓取失敗：", e)
-    return d
 
 
 def fetch_mock(day):
@@ -201,13 +233,13 @@ def analyze(d, day):
     a["res"], a["sup"], a["res_oi"], a["sup_oi"] = sr(d["oi_today"], idx)
     a["res_prev"], a["sup_prev"], _, _ = sr(d["oi_prev"], idx)
     a["basis"] = d["fut_close"] - idx
-    a["fi_delta"] = d["fi_fut_net"] - d["fi_fut_net_prev"]
+    a["fi_delta"] = (d["fi_fut_net"] - d["fi_fut_net_prev"]) if d["fi_fut_net"] is not None and d["fi_fut_net_prev"] is not None else 0
     score = 0
     score += 1 if a["basis"] > 0 else -1
     score += 1 if a["fi_delta"] > 0 else (-1 if a["fi_delta"] < 0 else 0)
     if a["sup_prev"] and a["sup"]:
         score += (a["sup"] > a["sup_prev"]) - (a["sup"] < a["sup_prev"])
-    if d.get("pc_prev"):
+    if d.get("pc_prev") and d.get("pc"):
         score += (d["pc"] > d["pc_prev"]) - (d["pc"] < d["pc_prev"])
     a["score"] = score
 
@@ -227,18 +259,24 @@ def analyze(d, day):
         f"{move(a['res'], a['res_prev'], '壓力')}，{move(a['sup'], a['sup_prev'], '支撐')}。",
     ]
     net = d["fi_fut_net"]
-    side = "多單" if net >= 0 else "空單"
-    if a["fi_delta"] == 0:
-        chg = "跟前一天差不多"
+    s["fi"] = []
+    if net is None:
+        s["fi"].append("外資台指期部位今天沒有取得資料。")
     else:
-        chg = f"比前一天{'偏多' if a['fi_delta'] > 0 else '偏空'}調整 {abs(round(a['fi_delta'])):,} 口"
-    s["fi"] = [
-        f"外資台指期淨{side} {abs(round(net)):,} 口，{chg}。",
-        f"外資選擇權部位：Call 淨{'買' if d['fi_call_lots'] >= 0 else '賣'} {abs(round(d['fi_call_lots'])):,} 口，"
-        f"Put 淨{'買' if d['fi_put_lots'] >= 0 else '賣'} {abs(round(d['fi_put_lots'])):,} 口。",
-    ]
-    pc_line = f"P/C 比是 {d['pc']:.0f}%" if d["pc"] > 5 else f"P/C 比是 {d['pc']:.2f}"
-    if d.get("pc_prev"):
+        side = "多單" if net >= 0 else "空單"
+        if a["fi_delta"] == 0:
+            chg = "跟前一天差不多"
+        else:
+            chg = f"比前一天{'偏多' if a['fi_delta'] > 0 else '偏空'}調整 {abs(round(a['fi_delta'])):,} 口"
+        s["fi"].append(f"外資台指期淨{side} {abs(round(net)):,} 口，{chg}。")
+    if d["fi_call_lots"] is not None and d["fi_put_lots"] is not None:
+        s["fi"].append(f"外資選擇權部位：Call 淨{'買' if d['fi_call_lots'] >= 0 else '賣'} {abs(round(d['fi_call_lots'])):,} 口，"
+                       f"Put 淨{'買' if d['fi_put_lots'] >= 0 else '賣'} {abs(round(d['fi_put_lots'])):,} 口。")
+    if d["pc"] is None:
+        pc_line = "P/C 比今天沒有取得資料"
+    else:
+        pc_line = f"P/C 比是 {d['pc']:.0f}%" if d["pc"] > 5 else f"P/C 比是 {d['pc']:.2f}"
+    if d.get("pc_prev") and d.get("pc"):
         pc_line += f"，{'高於' if d['pc'] > d['pc_prev'] else '低於'}前一天"
     s["pcvix"] = [pc_line + "。"]
     if d.get("vix"):
@@ -343,13 +381,19 @@ def slide_fi(d, a, day):
     im, dr = base("外資動向", day)
     net = d["fi_fut_net"]
     dr.text((80, 120), "台指期 未平倉淨口數", font=font(32), fill=GREY)
-    dr.text((80, 165), f"{'淨多' if net >= 0 else '淨空'} {abs(round(net)):,} 口", font=font(72, True),
-            fill=colored(net))
-    dr.text((80, 265), f"較前日 {'+' if a['fi_delta'] >= 0 else '−'}{abs(round(a['fi_delta'])):,} 口",
-            font=font(36), fill=colored(a["fi_delta"]))
+    if net is None:
+        dr.text((80, 165), "未取得", font=font(72, True), fill=GREY)
+    else:
+        dr.text((80, 165), f"{'淨多' if net >= 0 else '淨空'} {abs(round(net)):,} 口", font=font(72, True),
+                fill=colored(net))
+        dr.text((80, 265), f"較前日 {'+' if a['fi_delta'] >= 0 else '−'}{abs(round(a['fi_delta'])):,} 口",
+                font=font(36), fill=colored(a["fi_delta"]))
     dr.text((720, 120), "選擇權 未平倉淨額", font=font(32), fill=GREY)
     for i, (k, lab) in enumerate((("call", "Call"), ("put", "Put"))):
         lots, yi = d[f"fi_{k}_lots"], d[f"fi_{k}_yi"]
+        if lots is None:
+            dr.text((720, 175 + i * 70), f"{lab}  未取得", font=font(34), fill=GREY)
+            continue
         dr.text((720, 175 + i * 70), f"{lab}  淨{'買' if lots >= 0 else '賣'} {abs(round(lots)):,} 口"
                 f"（{round(yi):,} 億）", font=font(34), fill=WHITE)
     return im
@@ -359,8 +403,8 @@ def slide_pcvix(d, a, day):
     im, dr = base("P/C 比與 VIX", day)
     pc = d["pc"]
     dr.text((120, 120), "P/C 比（未平倉）", font=font(32), fill=GREY)
-    dr.text((120, 165), f"{pc:.0f}%" if pc > 5 else f"{pc:.2f}", font=font(96, True), fill=WHITE)
-    if d.get("pc_prev"):
+    dr.text((120, 165), "未取得" if pc is None else (f"{pc:.0f}%" if pc > 5 else f"{pc:.2f}"), font=font(96, True), fill=WHITE)
+    if d.get("pc_prev") and pc is not None:
         dr.text((120, 285), f"前一天 {d['pc_prev']:.0f}%" if pc > 5 else f"前一天 {d['pc_prev']:.2f}",
                 font=font(30), fill=GREY)
     dr.text((720, 120), "台指 VIX", font=font(32), fill=GREY)
@@ -448,7 +492,7 @@ def build(day, out, mock=False, offline=False):
                 w.writerow(["date", "index", "index_chg", "futures", "basis", "resistance", "support",
                             "fi_fut_net", "pc", "vix", "signal_score"])
             w.writerow([f"{day:%Y-%m-%d}", round(d["idx_close"]), round(d["idx_chg"]), round(d["fut_close"]),
-                        round(a["basis"]), a["res"], a["sup"], round(d["fi_fut_net"]), d["pc"], d.get("vix"),
+                        round(a["basis"]), a["res"], a["sup"], d["fi_fut_net"], d["pc"], d.get("vix"),
                         a["score"]])
     print(f"完成：{video}（{duration(video):.0f} 秒，{video.stat().st_size / 1e6:.1f} MB）")
     return video
