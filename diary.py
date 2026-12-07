@@ -18,7 +18,7 @@ UA = {"User-Agent": "Mozilla/5.0 (tw-option-diary)"}
 W, H = 1280, 720
 RED, GREEN, WHITE, GREY, BG, ACCENT = "#ff4d4f", "#2ecc71", "#ffffff", "#9aa4b2", "#0f1724", "#f5b942"
 VOICE = os.environ.get("TTS_VOICE", "zh-TW-HsiaoChenNeural")
-RANGE = 2500  # 只看指數上下幾點內的履約價
+RANGE = 3000  # 只看指數上下幾點內的履約價
 HISTORY = Path(__file__).parent / "data" / "history.csv"
 
 FONT_CANDIDATES = [
@@ -215,12 +215,12 @@ def fetch_mock(day):
 
 # ---------------------------------------------------------------- 解讀（模板）
 def sr(oi, center):
-    near = {k: v for k, v in oi.items() if abs(k - center) <= RANGE}
-    if not near:
-        return None, None, 0, 0
-    rk = max(near, key=lambda k: near[k]["call"])
-    sk = max(near, key=lambda k: near[k]["put"])
-    return rk, sk, near[rk]["call"], near[sk]["put"]
+    """壓力＝指數「上方」Call 未平倉最大的履約價；支撐＝指數「下方」Put 未平倉最大的履約價。"""
+    above = {k: v for k, v in oi.items() if center <= k <= center + RANGE}
+    below = {k: v for k, v in oi.items() if center - RANGE <= k <= center}
+    rk = max(above, key=lambda k: above[k]["call"]) if above else None
+    sk = max(below, key=lambda k: below[k]["put"]) if below else None
+    return rk, sk, (above[rk]["call"] if rk else 0), (below[sk]["put"] if sk else 0)
 
 
 def updown(v):
