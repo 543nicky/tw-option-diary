@@ -1,10 +1,15 @@
-name: 台指籌碼日記
+name: 交易學習日記
 
 on:
   schedule:
-    - cron: "10 9 * * 1-5"   # 台北時間 17:10（GitHub 排程可能晚 5～30 分鐘）
+    - cron: "10 9 * * 1-5"   # 台北 17:10。1-8 改由 Make 在 22:00 觸發後刪掉這段
   workflow_dispatch:
     inputs:
+      slot:
+        description: "哪一支影片（night＝22:00 當日總結）"
+        type: choice
+        options: [night]
+        default: night
       date:
         description: "指定日期 YYYY-MM-DD（空白＝今天）"
         required: false
@@ -16,12 +21,19 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: diary-${{ inputs.slot || 'night' }}
+  cancel-in-progress: false
+
 jobs:
   diary:
     runs-on: ubuntu-latest
+    env:
+      SLOT: ${{ inputs.slot || 'night' }}
+      DIARY_DATE: ${{ inputs.date }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: 安裝字型與 ffmpeg
@@ -32,7 +44,7 @@ jobs:
         id: build
         env:
           TZ: Asia/Taipei
-        run: python diary.py build ${{ inputs.date && format('--date {0}', inputs.date) || '' }} --out out
+        run: python diary.py build --slot "$SLOT" ${DIARY_DATE:+--date "$DIARY_DATE"} --out out
 
       - name: 發佈影片檔（GitHub Release）
         if: steps.build.outputs.made == 'yes'
@@ -56,13 +68,16 @@ jobs:
         run: |
           git config user.name "diary-bot"
           git config user.email "diary-bot@users.noreply.github.com"
-          git add data/history.csv
-          git commit -m "籌碼紀錄 ${{ steps.build.outputs.tag }}" || true
+          git add data/
+          git commit -m "紀錄 ${{ steps.build.outputs.tag }}" || true
+          git pull --rebase -q || true
           git push
 
-      - name: 只保留最近 20 天的影片檔
+      - name: 每個時段只保留最近 20 天的影片檔
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release list --limit 200 --json tagName -q '.[].tagName' | grep '^diary-' | sort -r | tail -n +21 \
-            | xargs -r -I{} gh release delete {} -y --cleanup-tag
+          for p in diary night morning open preclose; do
+            gh release list --limit 300 --json tagName -q '.[].tagName' | grep "^$p-" | sort -r | tail -n +21 \
+              | xargs -r -I{} gh release delete {} -y --cleanup-tag
+          done
