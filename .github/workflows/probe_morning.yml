@@ -1,0 +1,25 @@
+name: 07:00 資料源測試（階段 2-1）
+
+on:
+  schedule:
+    - cron: "0 23 * * 0-4"   # 台北週一到週五 07:00（GitHub 可能晚 10～30 分鐘）。測完要刪掉這兩行
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "日期 YYYY-MM-DD（空白＝今天）"
+        required: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests pandas lxml
+      - name: 測試資料源
+        env:
+          PROBE_DATE: ${{ inputs.date }}
+        run: python probe_morning.py "$PROBE_DATE"
