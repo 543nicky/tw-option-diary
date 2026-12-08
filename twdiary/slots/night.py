@@ -8,10 +8,10 @@ import os
 
 from PIL import Image
 
-from .. import history, taifex, trend, twse, yahoo
-from ..glossary import MEANING as M
+from .. import econ, history, live, taifex, trend, twse, yahoo
+from ..glossary import MEANING as M, QUESTIONS
 from ..cards import base
-from ..common import (ACCENT, BG, GREEN, GREY, RANGE, RED, WHITE, colored, font, font_path, fmt, safe,
+from ..common import (ACCENT, BG, GREEN, GREY, RANGE, RED, TZ, WHITE, colored, font, font_path, fmt, safe,
                       updown)
 
 NAME = "night"
@@ -44,6 +44,15 @@ def fetch(day: dt.date):
     d["trend"] = {}
     for sym, label in TREND:
         safe(d, f"{label} 三週期", _trend, day, sym, label)
+    d.update({"margin": None, "margin_prev": None, "night": None, "pre": None, "us_data": None, "us_next": None})
+    safe(d, "融資資料", twse.margin, day)
+    now = dt.datetime.now(TZ)
+    d["live"] = now.date() == day
+    if d["live"]:  # 夜盤、盤前、今天的美國數據只有當天抓得到
+        safe(d, "夜盤資料", live.taifex_night)
+        safe(d, "美股盤前", live.us_premarket)
+        safe(d, "美國經濟數據", econ.today_us, now)
+    safe(d, "明天美國數據", econ.tomorrow_us, dt.datetime.combine(day, dt.time(22), tzinfo=TZ))
     return d
 
 
@@ -75,7 +84,20 @@ def fetch_mock(day):
             "fi_call_lots": 4120, "fi_call_yi": 3.2, "fi_put_lots": 9830, "fi_put_yi": 12.6,
             "pc": 112.4, "pc_prev": 125.3, "vix": 43.41, "vix_prev": 46.12,
             "inst_foreign": -249.46, "inst_trust": -50.54, "inst_dealer": 18.16, "inst_total": -281.84,
-            "trend": _mock_trend(day)}
+            "trend": _mock_trend(day), "margin": 3712.6, "margin_prev": 3725.4, "live": True,
+            "night": {"name": "臺指期126", "open": 39100, "high": 39159, "low": 38942, "last": 39062, "ref": 39043,
+                      "chg": 19, "volume": 4175, "time": "21:58"},
+            "pre": [{"name": "標普 500 期貨", "last": 7267.25, "prev": 7231.25, "pct": 0.50, "time": "21:58"},
+                    {"name": "那斯達克期貨", "last": 26706.5, "prev": 26490.75, "pct": 0.81, "time": "21:58"},
+                    {"name": "道瓊期貨", "last": 50544, "prev": 50481, "pct": 0.12, "time": "21:58"},
+                    {"name": "台積電 ADR", "last": 346.17, "prev": 358.41, "pct": -3.42, "time": "21:58"},
+                    {"name": "輝達", "last": 133.75, "prev": 138.81, "pct": -3.65, "time": "21:58"}],
+            "us_data": [{"zh": "通膨預期", "title": "NY Fed 1-Year Consumer Inflation Expectations", "tpe": "00:00",
+                         "actual": "3.5%", "forecast": "3.7%", "previous": "3.9%", "beat": False, "inflation": True},
+                        {"zh": "消費信貸", "title": "Consumer Credit", "tpe": "04:00", "actual": None,
+                         "forecast": "14.20B", "previous": "26.09B", "beat": None, "inflation": False}],
+            "us_next": [{"zh": "聯準會利率決策", "tpe": "12/11 03:00", "impact": "High", "forecast": "4.25%",
+                         "previous": "4.00%"}]}
 
 
 def _mock_trend(day):
@@ -366,14 +388,124 @@ def analyze(d, day, mock=False):
         s["stage"].append("今天大盤在第二階段，代表多方環境還在。" if t["stage"] == 2 else
                           "今天大盤不在第二階段，照規則代表要提高現金比重。")
 
+    # 融資餘額
+    mg, mp = d.get("margin"), d.get("margin_prev")
+    if mg is None:
+        s["margin"] = ["融資餘額今天還沒公布，或沒有取得資料。", *M["margin"]]
+    else:
+        ch = mg - (mp or mg)
+        s["margin"] = [f"融資餘額 {round(mg):,} 億元，" + ("和前一天差不多。" if round(ch) == 0 else
+                       f"比前一天{'增加' if ch > 0 else '減少'} {abs(round(ch)):,} 億元。"), *M["margin"]]
+        up = d["idx_chg"] >= 0
+        if round(ch) == 0:
+            s["margin"].append("今天融資幾乎沒變，散戶態度觀望。")
+        elif up and ch < 0:
+            s["margin"].append("今天指數漲、融資減，籌碼往法人集中，比較安定。")
+        elif up and ch > 0:
+            s["margin"].append("今天指數漲、融資也增加，散戶在追價，要留意籌碼變得比較浮動。")
+        elif not up and ch > 0:
+            s["margin"].append("今天指數跌、融資卻增加，散戶在接刀，是風險訊號。")
+        else:
+            s["margin"].append("今天指數跌、融資也減少，散戶在退場或被斷頭，籌碼在清洗。")
+
+    # 夜盤
+    n_ = d.get("night")
+    if not n_:
+        s["night"] = ["這次沒有取得夜盤即時資料。" if d.get("live") else "這次是補做過去的日期，沒有夜盤即時資料。"]
+    else:
+        nc = round(n_["last"] - n_["ref"])
+        s["night"] = [f"台指期夜盤到 {n_['time']}，現價 {round(n_['last']):,}，和今天日盤結算價 {round(n_['ref']):,} 比，"
+                      f"{'漲' if nc >= 0 else '跌'} {abs(nc):,} 點；今晚最高 {round(n_['high']):,}、最低 {round(n_['low']):,}。",
+                      *M["night"]]
+        if nc > 50:
+            t_ = "今晚夜盤偏強，明天開盤容易偏多"
+        elif nc < -50:
+            t_ = "今晚夜盤偏弱，明天開盤容易偏空"
+        else:
+            t_ = "今晚夜盤在平盤附近，國際消息的影響不大"
+        if a["res"] and n_["last"] > a["res"]:
+            t_ += f"；而且已經站上週選壓力 {a['res']:,}"
+        elif a["sup"] and n_["last"] < a["sup"]:
+            t_ += f"；而且已經跌破週選支撐 {a['sup']:,}"
+        s["night"].append(t_ + "。")
+
+    # 美股盤前
+    pre = d.get("pre")
+    if not pre:
+        s["pre"] = []
+    else:
+        pct = lambda x: f"{x['name']}{'漲' if x['pct'] >= 0 else '跌'} {abs(x['pct']):.1f}%"  # noqa: E731
+        fut = [x for x in pre if "期貨" in x["name"]]
+        stk = [x for x in pre if "期貨" not in x["name"]]
+        s["pre"] = []
+        if fut:
+            s["pre"].append(f"美股盤前，{fut[0]['time']} 的報價：" + "、".join(pct(x) for x in fut) + "。")
+        if stk:
+            s["pre"].append("個股：" + "、".join(pct(x) for x in stk) + "（和前一個常規盤收盤比）。")
+        s["pre"] += M["premarket"]
+        avg = sum(x["pct"] for x in fut) / len(fut) if fut else 0
+        s["pre"].append("今天美股期貨偏多，今晚美股開盤可能偏強。" if avg > 0.3 else
+                        "今天美股期貨偏弱，今晚美股開盤可能偏弱。" if avg < -0.3 else
+                        "今天美股期貨變動不大，今晚開盤可能平穩。")
+
+    # 美國經濟數據
+    us = d.get("us_data")
+    if us is None:
+        s["us"] = [] if not d.get("live") else ["今天的美國經濟數據沒有取得。"]
+    elif not us:
+        s["us"] = ["今天沒有重要的美國經濟數據公布。"]
+    else:
+        s["us"] = []
+        for x in us[:4]:
+            if x["actual"]:
+                cmp_ = "符合預期" if x["beat"] is None else ("高於預期" if x["beat"] else "低於預期")
+                s["us"].append(f"{x['zh']}，台北 {x['tpe']} 公布：實際 {x['actual']}，預測 {x['forecast'] or '無'}，"
+                               f"前值 {x['previous'] or '無'}，{cmp_}。")
+            else:
+                s["us"].append(f"{x['zh']}，預計台北 {x['tpe']} 公布，預測 {x['forecast'] or '無'}，前值 {x['previous'] or '無'}。")
+        s["us"] += M["us_data"]
+        infl = [x for x in us if x["inflation"] and x["beat"] is not None]
+        if any(x["beat"] for x in infl):
+            s["us"].append("今天有通膨數據高於預期，市場會擔心降息變慢，對股市偏壓力。")
+        elif infl:
+            s["us"].append("今天通膨數據低於預期，降息的想像增加，對股市比較有利。")
+        elif any(x["actual"] for x in us):
+            s["us"].append("今天公布的數據不是通膨類，對市場的影響通常比較小。")
+        else:
+            s["us"].append("今天的數據還沒公布，明天早上七點的影片會整理結果。")
+
     # 小結
     tone = "大致偏多" if score >= 2 else ("大致偏空" if score <= -2 else "多空分歧")
     s["sum"] = [
         f"今天的籌碼訊號分數是 {score:+d}，{tone}。",
         M["score"],
-        f"明天先看週選下方 {a['sup']:,} 支撐和上方 {a['res']:,} 壓力守不守得住。以上是今天的學習紀錄。",
+        f"明天先看週選下方 {a['sup']:,} 支撐和上方 {a['res']:,} 壓力守不守得住。",
     ]
-    a["sent"] = s
+
+    # 明日行事曆
+    nxt = day + dt.timedelta(days=3 if day.weekday() == 4 else 1)
+    cal = [f"明天是 {nxt:%m/%d}（{'一二三四五六日'[nxt.weekday()]}）。"]
+    if nxt.weekday() == 2:
+        third = nxt.day >= 15 and nxt.day <= 21
+        cal.append(f"明天是{'月選和週選' if third else '週選'}結算日，13:30 結算。" + M["settle"])
+    us_next = d.get("us_next") or []
+    if us_next:
+        cal.append("明晚的美國數據：" + "；".join(
+            f"{x['tpe']} {x['zh']}" + (f"，預測 {x['forecast']}" if x["forecast"] else "") for x in us_next[:4]) + "。")
+    else:
+        cal.append("明晚沒有重要的美國數據。")
+    s["cal"] = cal
+    a["next_day"] = nxt
+
+    # 自問一題
+    qi = day.toordinal() % len(QUESTIONS)
+    a["q_id"] = qi
+    s["question"] = [f"最後是今天的自問一題：{QUESTIONS[qi][0]}", "你可以先想一想，答案明天早上七點公布。以上是今天的學習紀錄。"]
+
+    # 說明欄的順序和影片一樣
+    order = ["price", "inst", "margin", "fi", "fi_opt", "sr_num", "sr", "pc", "vix", "trend", "template", "stage",
+             "night", "us", "pre", "sum", "cal", "question"]
+    a["sent"] = {k: s[k] for k in order if k in s}
     return a
 
 
@@ -576,6 +708,90 @@ def slide_template(d, a, day):
     return im
 
 
+def slide_margin(d, a, day):
+    im, dr = base("融資餘額", day, SIZE)
+    mg, mp = d.get("margin"), d.get("margin_prev")
+    dr.text((80, 120), "融資餘額（上市）", font=font(32), fill=GREY)
+    if mg is None:
+        dr.text((80, 165), "未取得", font=font(96, True), fill=GREY)
+        return im
+    ch = mg - (mp or mg)
+    dr.text((80, 165), f"{round(mg):,} 億元", font=font(96, True), fill=WHITE)
+    dr.text((80, 285), f"較前日 {'+' if ch >= 0 else '−'}{abs(round(ch)):,} 億元", font=font(40, True), fill=colored(ch))
+    dr.text((760, 120), "加權指數", font=font(32), fill=GREY)
+    dr.text((760, 165), f"{'▲' if d['idx_chg'] >= 0 else '▼'} {abs(round(d['idx_chg'])):,} 點", font=font(56, True),
+            fill=colored(d["idx_chg"]))
+    dr.text((760, 250), "指數漲、融資減 → 籌碼安定", font=font(24), fill=GREY)
+    dr.text((760, 285), "指數跌、融資增 → 散戶接刀", font=font(24), fill=GREY)
+    return im
+
+
+def slide_night_pre(d, a, day):
+    im, dr = base("台指期夜盤、美股盤前", day, SIZE)
+    n_ = d.get("night")
+    dr.text((60, 100), "台指期夜盤", font=font(30), fill=GREY)
+    if n_:
+        nc = n_["last"] - n_["ref"]
+        dr.text((60, 145), f"{round(n_['last']):,}", font=font(80, True), fill=colored(nc))
+        dr.text((60, 250), f"{'▲' if nc >= 0 else '▼'} {abs(round(nc)):,}（對日盤結算 {round(n_['ref']):,}）",
+                font=font(28, True), fill=colored(nc))
+        dr.text((60, 300), f"高 {round(n_['high']):,}　低 {round(n_['low']):,}", font=font(28), fill=WHITE)
+        dr.text((60, 345), f"資料時間 {n_['time']}", font=font(22), fill=GREY)
+    else:
+        dr.text((60, 145), "未取得", font=font(72, True), fill=GREY)
+    dr.text((640, 100), "美股盤前（和前一常規盤收盤比）", font=font(26), fill=GREY)
+    for i, x in enumerate(d.get("pre") or []):
+        y = 150 + i * 62
+        dr.text((640, y), x["name"], font=font(30, True), fill=WHITE)
+        dr.text((900, y), f"{x['last']:,.2f}", font=font(28), fill=WHITE)
+        dr.text((1090, y), f"{'+' if x['pct'] >= 0 else '−'}{abs(x['pct']):.1f}%", font=font(30, True),
+                fill=colored(x["pct"]))
+    if not d.get("pre"):
+        dr.text((640, 150), "未取得", font=font(56, True), fill=GREY)
+    return im
+
+
+def slide_us_data(d, a, day):
+    im, dr = base("今天的美國經濟數據", day, SIZE)
+    heads = [("數據", 50), ("台北時間", 470), ("實際", 640), ("預測", 800), ("前值", 960), ("對預期", 1110)]
+    for h, x in heads:
+        dr.text((x, 100), h, font=font(26), fill=GREY)
+    for i, r in enumerate((d.get("us_data") or [])[:7]):
+        y = 150 + i * 58
+        dr.text((50, y), r["zh"][:16], font=font(28, True), fill=WHITE)
+        dr.text((470, y), r["tpe"] or "—", font=font(28), fill=WHITE)
+        dr.text((640, y), r["actual"] or "未公布", font=font(28, True), fill=WHITE if r["actual"] else GREY)
+        dr.text((800, y), r["forecast"] or "—", font=font(28), fill=WHITE)
+        dr.text((960, y), r["previous"] or "—", font=font(28), fill=GREY)
+        if r["actual"]:
+            tag, c = ("符合", WHITE) if r["beat"] is None else (("高於", RED) if r["beat"] else ("低於", GREEN))
+            dr.text((1110, y), tag, font=font(28, True), fill=c)
+    return im
+
+
+def slide_calendar(d, a, day):
+    im, dr = base("明日行事曆＋自問一題", day, SIZE)
+    nxt = a["next_day"]
+    dr.text((60, 100), f"明天 {nxt:%m/%d}（{'一二三四五六日'[nxt.weekday()]}）", font=font(34, True), fill=ACCENT)
+    y = 160
+    if nxt.weekday() == 2:
+        third = 15 <= nxt.day <= 21
+        dr.text((80, y), f"● {'月選＋週選' if third else '週選'}結算日（13:30）", font=font(30), fill=WHITE)
+        y += 52
+    for x in (d.get("us_next") or [])[:4]:
+        dr.text((80, y), f"● {x['tpe']}　{x['zh']}" + (f"（預測 {x['forecast']}）" if x["forecast"] else ""),
+                font=font(30), fill=WHITE)
+        y += 52
+    if y == 160:
+        dr.text((80, y), "● 沒有特別的事件", font=font(30), fill=GREY)
+        y += 52
+    q = QUESTIONS[a["q_id"]][0]
+    dr.rounded_rectangle([50, max(y + 20, 380), SIZE[0] - 50, max(y + 20, 380) + 130], 16, outline=ACCENT, width=3)
+    dr.text((80, max(y + 20, 380) + 15), "自問一題", font=font(26, True), fill=ACCENT)
+    dr.text((80, max(y + 20, 380) + 60), q, font=font(32, True), fill=WHITE)
+    return im
+
+
 def slide_sum(d, a, day):
     im, dr = base("今日小結", day, SIZE)
     tone = "偏多" if a["score"] >= 2 else ("偏空" if a["score"] <= -2 else "分歧")
@@ -589,16 +805,25 @@ def slide_sum(d, a, day):
 
 
 def slides(d, a, day, tmp):
+    """影片順序照背景第二節④：收盤 → 法人 → 融資 → 期貨與選擇權 → 三週期 → 夜盤 → 美國數據 → 盤前 → 小結 → 明日 → 自問一題"""
     s = a["sent"]
-    fi, pcvix = slide_fi(d, a, day), slide_pcvix(d, a, day)
-    base_ = [(slide_price(d, a, day), s["price"]), (slide_inst(d, a, day), s["inst"]),
-            (slide_sr_table(d, a, day), s["sr_num"]), (slide_chart(d, a, day, tmp), s["sr"]),
-            (fi, s["fi"]), (fi, s["fi_opt"]), (pcvix, s["pc"]), (pcvix, s["vix"])]
-    lights = slide_lights(d, a, day)
-    out = [*base_, (lights, s["trend"])]
+    fi, pcvix, lights = slide_fi(d, a, day), slide_pcvix(d, a, day), slide_lights(d, a, day)
+    out = [(slide_price(d, a, day), s["price"]), (slide_inst(d, a, day), s["inst"]),
+           (slide_margin(d, a, day), s["margin"]),
+           (fi, s["fi"]), (fi, s["fi_opt"]),
+           (slide_sr_table(d, a, day), s["sr_num"]), (slide_chart(d, a, day, tmp), s["sr"]),
+           (pcvix, s["pc"]), (pcvix, s["vix"]), (lights, s["trend"])]
     if s["template"]:
         out += [(slide_template(d, a, day), s["template"]), (lights, s["stage"])]
-    return out + [(slide_sum(d, a, day), s["sum"])]
+    night = slide_night_pre(d, a, day)
+    out.append((night, s["night"]))
+    if s["us"]:
+        out.append((slide_us_data(d, a, day), s["us"]))
+    if s["pre"]:
+        out.append((night, s["pre"]))
+    cal = slide_calendar(d, a, day)
+    out += [(slide_sum(d, a, day), s["sum"]), (cal, s["cal"]), (cal, s["question"])]
+    return [(im, sent) for im, sent in out if sent]
 
 
 # ---------------------------------------------------------------- 標題、說明欄、歷史紀錄
@@ -616,7 +841,8 @@ def history_row(d, a, day):
               "fi_fut_net", "pc", "vix", "signal_score", "turnover_yi",
               "inst_foreign_yi", "inst_trust_yi", "inst_dealer_yi", "inst_total_yi",
               "twii_month", "twii_week", "twii_day", "twii_template", "twii_stage",
-              "w_code", "w_res1", "w_res2", "w_sup1", "w_sup2", "m_code", "m_res2", "m_sup2"]
+              "w_code", "w_res1", "w_res2", "w_sup1", "w_sup2", "m_code", "m_res2", "m_sup2",
+              "margin_yi", "night_last", "q_id"]
 
     def r(v):
         return None if v is None else round(v)
@@ -634,4 +860,5 @@ def history_row(d, a, day):
     k = lambda rows, i: rows[i][0] if len(rows) > i else None  # noqa: E731
     row += [d["opt"]["week"]["code"], k(w["res"], 0), k(w["res"], 1), k(w["sup"], 0), k(w["sup"], 1),
             d["opt"]["month"]["code"], k(m["res"], 1), k(m["sup"], 1)]
+    row += [r(d.get("margin")), r((d.get("night") or {}).get("last")), a["q_id"]]
     return HISTORY, header, row

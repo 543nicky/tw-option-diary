@@ -33,3 +33,23 @@ def institutional(d, day):
     d["inst_trust"] = pick("投信")
     d["inst_dealer"] = pick("自營商(自行買賣)", "自營商(避險)")
     d["inst_total"] = pick("合計")
+
+
+def margin(d, day):
+    """融資餘額（MI_MARGN 信用交易統計），單位換成億元。結果：d["margin"]、d["margin_prev"]。
+    還沒公布或欄位不同時會丟出錯誤，影片顯示「未取得」。"""
+    j = requests.get("https://www.twse.com.tw/rwd/zh/marginTrading/MI_MARGN",
+                     params={"date": day.strftime("%Y%m%d"), "selectType": "MS", "response": "json"},
+                     headers=UA, timeout=60).json()
+    if j.get("stat") != "OK":
+        raise RuntimeError(f"融資：{j.get('stat')}")
+    for t in j.get("tables") or [j]:
+        fields = [str(f) for f in (t.get("fields") or [])]
+        for row in t.get("data") or []:
+            if "融資金額" in str(row[0]):
+                today = next(i for i, f in enumerate(fields) if "今日餘額" in f)
+                prev = next(i for i, f in enumerate(fields) if "前日餘額" in f)
+                d["margin"] = num(row[today]) / 1e5  # 仟元 → 億元
+                d["margin_prev"] = num(row[prev]) / 1e5
+                return
+    raise LookupError("融資表裡找不到「融資金額」那一列")
