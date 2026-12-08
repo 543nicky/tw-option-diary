@@ -40,7 +40,7 @@ def build(slot, day, out, mock=False, offline=False):
     if d is None:
         print(f"{day} 沒有資料（休市或尚未公布），不產生影片。")
         return None
-    a = m.analyze(d, day)
+    a = m.analyze(d, day, mock=mock)
     video = render(m.slides(d, a, day, tmp), tmp, out / f"{slot}_{day:%Y%m%d}.mp4", offline)
     title, desc = m.meta(d, a, day)
     meta = {"slot": slot, "date": f"{day:%Y-%m-%d}", "title": title[:100], "description": desc,
