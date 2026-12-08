@@ -8,7 +8,7 @@ import os
 
 from PIL import Image
 
-from .. import history, taifex, twse
+from .. import history, taifex, trend, twse, yahoo
 from ..glossary import MEANING as M
 from ..cards import base
 from ..common import (ACCENT, BG, GREEN, GREY, RANGE, RED, WHITE, colored, font, font_path, fmt, safe,
@@ -18,6 +18,7 @@ NAME = "night"
 LABEL = "當日總結"
 SIZE = (1280, 720)
 HISTORY = "history.csv"
+TREND = [("^TWII", "加權指數"), ("0050.TW", "0050"), ("006208.TW", "006208")]  # 三週期燈號的對象
 
 
 # ---------------------------------------------------------------- 抓資料
@@ -39,7 +40,14 @@ def fetch(day: dt.date):
     safe(d, "VIX 資料", taifex.vix, day)
     d.update({"inst_foreign": None, "inst_trust": None, "inst_dealer": None, "inst_total": None})
     safe(d, "三大法人資料", twse.institutional, day)
+    d["trend"] = {}
+    for sym, label in TREND:
+        safe(d, f"{label} 三週期", _trend, day, sym, label)
     return d
+
+
+def _trend(d, day, sym, label):
+    d["trend"][label] = trend.analyze(yahoo.daily(sym, day))
 
 
 def fetch_mock(day):
@@ -57,7 +65,25 @@ def fetch_mock(day):
             "oi_today": oi, "oi_prev": oi_prev, "fi_fut_net": -32150, "fi_fut_net_prev": -28800,
             "fi_call_lots": 4120, "fi_call_yi": 3.2, "fi_put_lots": 9830, "fi_put_yi": 12.6,
             "pc": 112.4, "pc_prev": 125.3, "vix": 31.4,
-            "inst_foreign": -249.46, "inst_trust": -50.54, "inst_dealer": 18.16, "inst_total": -281.84}
+            "inst_foreign": -249.46, "inst_trust": -50.54, "inst_dealer": 18.16, "inst_total": -281.84,
+            "trend": _mock_trend(day)}
+
+
+def _mock_trend(day):
+    """模擬 5 年日 K：前面上漲、最近一個月回檔，用來測畫面。"""
+    import numpy as np
+    import pandas as pd
+    out = {}
+    for i, (_, label) in enumerate(TREND):
+        rng = np.random.default_rng(day.toordinal() + i)
+        idx = pd.bdate_range(end=day, periods=1250)
+        ret = rng.normal(0.0008, 0.011, len(idx))
+        ret[-25:] -= 0.004 + 0.002 * i
+        close = 15000 * np.exp(np.cumsum(ret)) / (1 if i == 0 else 200)
+        df = pd.DataFrame({"open": close, "high": close * 1.005, "low": close * 0.995, "close": close,
+                           "volume": 1e6}, index=idx.date)
+        out[label] = trend.analyze(df)
+    return out
 
 
 # ---------------------------------------------------------------- 解讀（模板）
@@ -236,6 +262,42 @@ def analyze(d, day, mock=False):
         lvl = "超過 30，市場預期波動劇烈" if v > 30 else ("低於 20，市場相對平靜" if v < 20 else "在 20 到 30 之間，市場有點緊張")
         s["vix"] = [f"台指 VIX 是 {v:.1f}。", *M["vix"], f"今天{lvl}。"]
 
+    # 三週期燈號、趨勢樣板、大盤階段
+    tr = d.get("trend") or {}
+    t = tr.get("加權指數")
+    if not t:
+        s["trend"] = ["三週期燈號今天沒有取得資料。", *M["lights"]]
+        s["template"], s["stage"] = [], []
+    else:
+        lights = lambda x: f"月線{x['month']}燈、週線{x['week']}燈、日線{x['day']}燈"  # noqa: E731
+        s["trend"] = [f"三週期燈號：加權指數{lights(t)}。"]
+        others = [(k, v) for k, v in tr.items() if k != "加權指數"]
+        if others and all((v["month"], v["week"], v["day"]) == (t["month"], t["week"], t["day"]) for _, v in others):
+            s["trend"].append(f"{'和'.join(k for k, _ in others)} 的燈號跟加權指數一樣。")
+        else:
+            s["trend"] += [f"{k}：{lights(v)}。" for k, v in others]
+        s["trend"] += M["lights"]
+        if t["month"] == trend.RED:
+            s["trend"].append("今天加權指數月線是紅燈，代表長期趨勢不在多方。")
+        elif t["week"] == trend.RED:
+            s["trend"].append("今天加權指數週線是紅燈，代表可能離開第二階段。")
+        elif t["month"] == t["week"] == t["day"] == trend.GREEN:
+            s["trend"].append("今天三個週期都是綠燈，代表大方向、結構和時機一致向上。")
+        elif t["month"] == t["week"] == trend.GREEN:
+            s["trend"].append("今天月線和週線是綠燈、日線在整理，代表大方向沒變，要等日線重新轉強。")
+        else:
+            s["trend"].append("今天三個週期方向不一致，代表市場在整理，方向還不明確。")
+
+        n = t["template_ok"]
+        s["template"] = [f"加權指數的趨勢樣板，7 條符合 {n} 條。", *M["template"]]
+        miss = [f"第 {i} 條，{desc}" for i, desc, ok in t["template"] if not ok]
+        s["template"].append("今天七條全部符合，上升趨勢完整。" if not miss else
+                             "今天沒有符合的是：" + "；".join(miss) + "。")
+
+        s["stage"] = [f"用週線判斷，大盤目前是{trend.STAGE_NAME[t['stage']]}，因為{t['stage_note']}。", *M["stage"]]
+        s["stage"].append("今天大盤在第二階段，代表多方環境還在。" if t["stage"] == 2 else
+                          "今天大盤不在第二階段，照規則代表要提高現金比重。")
+
     # 小結
     tone = "大致偏多" if score >= 2 else ("大致偏空" if score <= -2 else "多空分歧")
     s["sum"] = [
@@ -365,6 +427,62 @@ def slide_pcvix(d, a, day):
     return im
 
 
+LIGHT_COLOR = {"綠": "#2ecc71", "黃": "#f5b942", "紅": "#ff4d4f"}
+
+
+def slide_lights(d, a, day):
+    im, dr = base("三週期燈號", day, SIZE)
+    tr = d.get("trend") or {}
+    if not tr:
+        dr.text((80, 200), "未取得", font=font(96, True), fill=GREY)
+        return im
+    cols = [("月線", "month"), ("週線", "week"), ("日線", "day")]
+    x0, xs, y0 = 70, [430, 600, 770], 105
+    for (name, _), x in zip(cols, xs):
+        dr.text((x - 30, y0), name, font=font(30), fill=GREY)
+    dr.text((900, y0), "趨勢樣板", font=font(30), fill=GREY)
+    for i, (label, t) in enumerate(tr.items()):
+        yy = y0 + 60 + i * 95
+        dr.text((x0, yy + 5), label, font=font(42, True), fill=WHITE)
+        for (_, key), x in zip(cols, xs):
+            c = LIGHT_COLOR[t[key]]
+            dr.ellipse([x - 32, yy, x + 32, yy + 64], fill=c)
+            dr.text((x - 14, yy + 12), t[key], font=font(30, True), fill=BG)
+        dr.text((920, yy + 8), f"{t['template_ok']} / 7", font=font(42, True), fill=WHITE)
+    t = tr.get("加權指數")
+    if t:
+        dr.text((x0, 480), f"大盤階段：{trend.STAGE_NAME[t['stage']]}", font=font(36, True),
+                fill="#2ecc71" if t["stage"] == 2 else ACCENT)
+    dr.text((x0, 530), "綠＝價格在均線上、均線上彎　紅＝價格在均線下、均線下彎　黃＝整理", font=font(22), fill=GREY)
+    return im
+
+
+def slide_template(d, a, day):
+    im, dr = base("加權指數 趨勢樣板", day, SIZE)
+    t = (d.get("trend") or {}).get("加權指數")
+    if not t:
+        dr.text((80, 200), "未取得", font=font(96, True), fill=GREY)
+        return im
+    p = t["close"]
+    vals = {
+        1: f"收盤 {p:,.0f}｜150日 {t['ma150']:,.0f}｜200日 {t['ma200']:,.0f}",
+        2: f"150日 {t['ma150']:,.0f}｜200日 {t['ma200']:,.0f}",
+        3: f"200日 {t['ma200']:,.0f}｜1 個月前 {t['ma200_1m']:,.0f}",
+        4: f"50日 {t['ma50']:,.0f}｜150日 {t['ma150']:,.0f}｜200日 {t['ma200']:,.0f}",
+        5: f"收盤 {p:,.0f}｜50日 {t['ma50']:,.0f}",
+        6: f"52 週低點 {t['lo52']:,.0f}｜高出 {(p / t['lo52'] - 1) * 100:.0f}%",
+        7: f"52 週高點 {t['hi52']:,.0f}｜距離 {(1 - p / t['hi52']) * 100:.0f}%",
+    }
+    for j, (i, desc, ok) in enumerate(t["template"]):
+        yy = 95 + j * 62
+        dr.text((60, yy), "✓" if ok else "×", font=font(36, True), fill="#2ecc71" if ok else RED)
+        dr.text((110, yy + 2), f"{i}. {desc}", font=font(28), fill=WHITE if ok else GREY)
+        dr.text((700, yy + 6), vals[i], font=font(22), fill=GREY)
+    dr.text((60, 95 + 7 * 62), f"符合 {t['template_ok']} / 7（第 8 條 RS 排名，指數不適用）", font=font(26, True),
+            fill=ACCENT)
+    return im
+
+
 def slide_sum(d, a, day):
     im, dr = base("今日小結", day, SIZE)
     tone = "偏多" if a["score"] >= 2 else ("偏空" if a["score"] <= -2 else "分歧")
@@ -379,10 +497,14 @@ def slide_sum(d, a, day):
 def slides(d, a, day, tmp):
     s = a["sent"]
     fi, pcvix = slide_fi(d, a, day), slide_pcvix(d, a, day)
-    return [(slide_price(d, a, day), s["price"]), (slide_inst(d, a, day), s["inst"]),
+    base_ = [(slide_price(d, a, day), s["price"]), (slide_inst(d, a, day), s["inst"]),
             (slide_chart(d, a, day, tmp), s["sr"]),
-            (fi, s["fi"]), (fi, s["fi_opt"]), (pcvix, s["pc"]), (pcvix, s["vix"]),
-            (slide_sum(d, a, day), s["sum"])]
+            (fi, s["fi"]), (fi, s["fi_opt"]), (pcvix, s["pc"]), (pcvix, s["vix"])]
+    lights = slide_lights(d, a, day)
+    out = [*base_, (lights, s["trend"])]
+    if s["template"]:
+        out += [(slide_template(d, a, day), s["template"]), (lights, s["stage"])]
+    return out + [(slide_sum(d, a, day), s["sum"])]
 
 
 # ---------------------------------------------------------------- 標題、說明欄、歷史紀錄
@@ -391,14 +513,15 @@ def meta(d, a, day):
     title = (f"{BRAND} {day:%Y/%m/%d}｜加權 {round(d['idx_close']):,}（{updown(d['idx_chg'])}"
              f"{abs(round(d['idx_chg'])):,}）支撐 {a['sup']:,} 壓力 {a['res']:,}")
     desc = ("\n".join(sum(a["sent"].values(), []))
-            + "\n\n資料來源：臺灣期貨交易所、臺灣證券交易所盤後公開資料。\n本頻道為個人學習紀錄。")
+            + "\n\n資料來源：臺灣期貨交易所、臺灣證券交易所盤後公開資料、Yahoo Finance。\n本頻道為個人學習紀錄。")
     return title, desc
 
 
 def history_row(d, a, day):
     header = ["date", "index", "index_chg", "futures", "basis", "resistance", "support",
               "fi_fut_net", "pc", "vix", "signal_score", "turnover_yi",
-              "inst_foreign_yi", "inst_trust_yi", "inst_dealer_yi", "inst_total_yi"]
+              "inst_foreign_yi", "inst_trust_yi", "inst_dealer_yi", "inst_total_yi",
+              "twii_month", "twii_week", "twii_day", "twii_template", "twii_stage"]
 
     def r(v):
         return None if v is None else round(v)
@@ -407,4 +530,6 @@ def history_row(d, a, day):
            round(a["basis"]), a["res"], a["sup"], d["fi_fut_net"], d["pc"], d.get("vix"), a["score"],
            r(d["turnover_yi"]), r(d.get("inst_foreign")), r(d.get("inst_trust")), r(d.get("inst_dealer")),
            r(d.get("inst_total"))]
+    t = (d.get("trend") or {}).get("加權指數") or {}
+    row += [t.get("month"), t.get("week"), t.get("day"), t.get("template_ok"), t.get("stage")]
     return HISTORY, header, row
