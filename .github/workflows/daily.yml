@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: "哪一支影片（night＝22:00 當日總結）"
+        description: "哪一支影片（night＝22:00 當日總結、morning＝07:00 全球盤勢）"
         type: choice
-        options: [night]
+        options: [night, morning]
         default: night
       date:
         description: "指定日期 YYYY-MM-DD（空白＝今天）"
