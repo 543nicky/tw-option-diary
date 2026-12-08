@@ -33,7 +33,8 @@ def fetch(day: dt.date):
     taifex.option_oi(d, day, prev_day)
     # 以下各段抓不到就記錄錯誤，畫面顯示「未取得」
     d.update({"fi_fut_net": None, "fi_fut_net_prev": None, "fi_call_lots": None, "fi_call_yi": None,
-              "fi_put_lots": None, "fi_put_yi": None, "pc": None, "pc_prev": None, "vix": None})
+              "fi_put_lots": None, "fi_put_yi": None, "pc": None, "pc_prev": None, "vix": None,
+              "vix_prev": None})
     safe(d, "外資期貨資料", taifex.foreign_futures, day, prev_day, q)
     safe(d, "外資選擇權資料", taifex.foreign_options, day, q)
     safe(d, "P/C 比資料", taifex.pc_ratio, day, prev_day, q)
@@ -54,17 +55,25 @@ def fetch_mock(day):
     import random
     random.seed(day.toordinal())
     idx = 38886.28
-    oi, oi_prev = {}, {}
-    for k in range(36000, 42001, 100):
-        c = int(max(0, 1100 - abs(k - 40000) / 2.5 + random.randint(0, 200))) if k >= 38500 else random.randint(50, 300)
-        p = int(max(0, 1000 - abs(k - 38000) / 3 + random.randint(0, 200))) if k <= 39500 else random.randint(50, 400)
-        oi[k] = {"call": c, "put": p}
-        oi_prev[k] = {"call": int(c * 0.9), "put": int(p * 1.05)}
+    def book(scale, shift):
+        oi, oi_prev = {}, {}
+        for k in range(35000, 43001, 100):
+            c = int(scale * max(0, 1100 - abs(k - 40000 - shift) / 2.5 + random.randint(0, 200))) if k >= 38500 \
+                else random.randint(50, 300)
+            p = int(scale * max(0, 1000 - abs(k - 38000 - shift) / 3 + random.randint(0, 200))) if k <= 39500 \
+                else random.randint(50, 400)
+            oi[k] = {"call": c, "put": p}
+            oi_prev[k] = {"call": int(c * 0.9), "put": int(p * 1.05)}
+        return oi, oi_prev
+    wt, wp = book(9, 300)
+    mt, mp = book(6, 0)
+    opt = {"week": {"code": "202612W2", "expiry": dt.date(2026, 12, 9), "today": wt, "prev": wp},
+           "month": {"code": "202612", "expiry": dt.date(2026, 12, 16), "today": mt, "prev": mp}}
     return {"idx_close": idx, "idx_chg": -2077.18, "turnover_yi": 7123.4, "fut_close": 39150, "fut_chg": -1344,
-            "prev_day": fmt(day - dt.timedelta(days=3)), "opt_month": day.strftime("%Y%m"),
-            "oi_today": oi, "oi_prev": oi_prev, "fi_fut_net": -32150, "fi_fut_net_prev": -28800,
+            "prev_day": fmt(day - dt.timedelta(days=3)), "opt": opt, "opt_date": day,
+            "fi_fut_net": -32150, "fi_fut_net_prev": -28800,
             "fi_call_lots": 4120, "fi_call_yi": 3.2, "fi_put_lots": 9830, "fi_put_yi": 12.6,
-            "pc": 112.4, "pc_prev": 125.3, "vix": 31.4,
+            "pc": 112.4, "pc_prev": 125.3, "vix": 43.41, "vix_prev": 46.12,
             "inst_foreign": -249.46, "inst_trust": -50.54, "inst_dealer": 18.16, "inst_total": -281.84,
             "trend": _mock_trend(day)}
 
@@ -88,13 +97,33 @@ def _mock_trend(day):
 
 # ---------------------------------------------------------------- 解讀（模板）
 # 每個指標照「數字 → 意義 → 今天的狀況」三段講；「意義」從 glossary.py 拿。
-def sr(oi, center):
-    """壓力＝指數「上方」Call 未平倉最大的履約價；支撐＝指數「下方」Put 未平倉最大的履約價。"""
-    above = {k: v for k, v in oi.items() if center <= k <= center + RANGE}
-    below = {k: v for k, v in oi.items() if center - RANGE <= k <= center}
-    rk = max(above, key=lambda k: above[k]["call"]) if above else None
-    sk = max(below, key=lambda k: below[k]["put"]) if below else None
-    return rk, sk, (above[rk]["call"] if rk else 0), (below[sk]["put"] if sk else 0)
+def sr(today, prev, center):
+    """壓力＝指數「上方」Call 未平倉前兩大的履約價；支撐＝指數「下方」Put 未平倉前兩大。
+    每個是 (履約價, 口數, 比前一天增減, 前一天有沒有這個履約價)。"""
+    def top2(side, lo, hi):
+        ks = [k for k in today if lo <= k <= hi and today[k][side] > 0]
+        ks.sort(key=lambda k: -today[k][side])
+        return [(k, today[k][side], today[k][side] - prev.get(k, {}).get(side, 0), k in prev) for k in ks[:2]]
+    return top2("call", center, center + RANGE), top2("put", center - RANGE, center)
+
+
+def opt_label(o, same=False):
+    e = o["expiry"]
+    if same:
+        return f"週選＝月選（{e:%m/%d} 到期）"
+    if len(o["code"]) == 6:
+        return f"月選 {int(o['code'][4:6])} 月（{e:%m/%d} 到期）"
+    return f"週選（{e:%m/%d} 到期）"
+
+
+def kfmt(k):
+    return f"{k:,}" if k else "—"
+
+
+def lots(v, new=True):
+    if not new:
+        return "新合約"
+    return "持平" if v == 0 else f"{'+' if v > 0 else '−'}{abs(v):,} 口"
 
 
 def yi(v):
@@ -123,16 +152,29 @@ def analyze(d, day, mock=False):
     a = {}
     s = {}
     idx = d["idx_close"]
-    a["res"], a["sup"], a["res_oi"], a["sup_oi"] = sr(d["oi_today"], idx)
-    a["res_prev"], a["sup_prev"], _, _ = sr(d["oi_prev"], idx)
+    same = d["opt"]["week"]["code"] == d["opt"]["month"]["code"]
+    a["opt"] = {}
+    for key in ("week", "month"):
+        o = d["opt"][key]
+        res, sup = sr(o["today"], o["prev"], idx)
+        pres, psup = sr(o["prev"], {}, idx)
+        a["opt"][key] = {"label": opt_label(o, same), "res": res, "sup": sup,
+                         "res_prev": pres[0][0] if pres else None, "sup_prev": psup[0][0] if psup else None}
+    a["same"] = same
+    w, m = a["opt"]["week"], a["opt"]["month"]
+    a["res"] = w["res"][0][0] if w["res"] else None
+    a["sup"] = w["sup"][0][0] if w["sup"] else None
+    # 籌碼訊號分數用月選支撐的移動（月選比較穩定）
+    a["m_sup"] = m["sup"][0][0] if m["sup"] else None
+    a["sup_prev"] = m["sup_prev"]
     a["basis"] = d["fut_close"] - idx
     a["fi_delta"] = (d["fi_fut_net"] - d["fi_fut_net_prev"]) \
         if d["fi_fut_net"] is not None and d["fi_fut_net_prev"] is not None else 0
     score = 0
     score += 1 if a["basis"] > 0 else -1
     score += 1 if a["fi_delta"] > 0 else (-1 if a["fi_delta"] < 0 else 0)
-    if a["sup_prev"] and a["sup"]:
-        score += (a["sup"] > a["sup_prev"]) - (a["sup"] < a["sup_prev"])
+    if a["sup_prev"] and a["m_sup"]:
+        score += (a["m_sup"] > a["sup_prev"]) - (a["m_sup"] < a["sup_prev"])
     if d.get("pc_prev") and d.get("pc"):
         score += (d["pc"] > d["pc_prev"]) - (d["pc"] < d["pc_prev"])
     a["score"] = score
@@ -178,26 +220,47 @@ def analyze(d, day, mock=False):
         if day.month in (3, 6, 9, 12) and day.day >= 15 and d["inst_trust"] > 0:
             s["inst"].append("投信買超，又接近季底，可能有作帳行情。")
 
-    # 支撐壓力
-    def move(now, before, name):
-        if not now or not before or now == before:
-            return f"{name}跟前一天一樣"
-        return f"{name}從 {before:,} {'上移' if now > before else '下移'}到 {now:,}"
+    # 支撐壓力（週選＋月選，第一大和第二大）
+    def line(name, side, rows):
+        if not rows:
+            return f"{name}在指數 {RANGE:,} 點範圍內沒有資料。"
+        k, oi, chg, had = rows[0]
+        t = f"{name}第一大在 {k:,}，{side} {oi:,} 口，比前一天 {lots(chg, had)}"
+        if len(rows) > 1:
+            k2, oi2, chg2, had2 = rows[1]
+            t += f"；第二大在 {k2:,}，{oi2:,} 口，{lots(chg2, had2)}"
+        return t + "。"
 
-    s["sr"] = [
-        f"選擇權 {d['opt_month']} 月合約，上方壓力在 {a['res']:,}，Call 未平倉 {a['res_oi']:,} 口。",
-        f"下方支撐在 {a['sup']:,}，Put 未平倉 {a['sup_oi']:,} 口。",
-        *M["sr"],
-        f"今天指數離壓力 {a['res'] - round(idx):,} 點，離支撐 {round(idx) - a['sup']:,} 點，"
-        f"比較靠近{'壓力' if a['res'] - idx < idx - a['sup'] else '支撐'}。",
-    ]
+    s["sr_num"] = []
+    for key in (("week",) if same else ("week", "month")):
+        o = a["opt"][key]
+        s["sr_num"] += [f"{o['label']}：" + line("壓力", "Call", o["res"]), line("支撐", "Put", o["sup"])]
+
+    s["sr"] = [*M["sr"], *([] if same else [M["sr_week_month"]]), M["sr_rank"], M["sr_change"]]
+    today = []
+    if a["res"] and a["sup"]:
+        today.append(f"今天指數 {round(idx):,}，離週選壓力 {a['res'] - round(idx):,} 點，離支撐 {round(idx) - a['sup']:,} 點，"
+                     f"比較靠近{'壓力' if a['res'] - idx < idx - a['sup'] else '支撐'}。")
+    for name, rows in (("壓力", w["res"]), ("支撐", w["sup"])):
+        if len(rows) == 2:
+            (k1, o1, c1, h1), (k2, o2, c2, h2) = rows
+            if o2 >= o1 * 0.8:
+                lo_, hi_ = sorted((k1, k2))
+                today.append(f"週選{name}第一大和第二大口數接近，{name}是 {lo_:,} 到 {hi_:,} 的區間。")
+            else:
+                today.append(f"週選{name}第一大口數明顯比較多，{k1:,} 這個價位比較明確。")
+            if h1 and c1 != 0:
+                today.append(f"{name} {k1:,} 的口數{'增加' if c1 > 0 else '減少'}，代表賣方在{'加強防守' if c1 > 0 else '撤退'}。")
     moves = []
-    if a["res_prev"] and a["res"] != a["res_prev"]:
-        moves.append("壓力上移，賣方把天花板往上調" if a["res"] > a["res_prev"] else "壓力下移，天花板被往下壓")
-    if a["sup_prev"] and a["sup"] != a["sup_prev"]:
-        moves.append("支撐上移，地板墊高，偏多" if a["sup"] > a["sup_prev"] else "支撐下移，地板往下，偏空")
-    s["sr"].append(f"{move(a['res'], a['res_prev'], '壓力')}，{move(a['sup'], a['sup_prev'], '支撐')}。")
-    s["sr"].append(M["sr_move"] + ("今天" + "；".join(moves) + "。" if moves else "今天區間沒有改變。"))
+    for name, o in (("週選", w), ("月選", m)) if not same else (("週選", w),):
+        now_r = o["res"][0][0] if o["res"] else None
+        now_s = o["sup"][0][0] if o["sup"] else None
+        if o["res_prev"] and now_r and now_r != o["res_prev"]:
+            moves.append(f"{name}壓力從 {o['res_prev']:,} {'上移' if now_r > o['res_prev'] else '下移'}到 {now_r:,}")
+        if o["sup_prev"] and now_s and now_s != o["sup_prev"]:
+            moves.append(f"{name}支撐從 {o['sup_prev']:,} {'上移' if now_s > o['sup_prev'] else '下移'}到 {now_s:,}")
+    today.append(M["sr_move"] + ("今天" + "；".join(moves) + "。" if moves else "今天第一大的價位都沒有移動，區間沒變。"))
+    s["sr"] += today
 
     # 外資期貨與選擇權
     net, dl = d["fi_fut_net"], a["fi_delta"]
@@ -257,10 +320,15 @@ def analyze(d, day, mock=False):
     # 台指 VIX
     v = d.get("vix")
     if not v:
-        s["vix"] = ["台指 VIX 今天沒有取得資料，這個問題接下來會修好。", *M["vix"]]
+        s["vix"] = ["台指 VIX 今天沒有取得資料。", *M["vix"]]
     else:
         lvl = "超過 30，市場預期波動劇烈" if v > 30 else ("低於 20，市場相對平靜" if v < 20 else "在 20 到 30 之間，市場有點緊張")
-        s["vix"] = [f"台指 VIX 是 {v:.1f}。", *M["vix"], f"今天{lvl}。"]
+        vp = d.get("vix_prev")
+        s["vix"] = [f"台指 VIX 是 {v:.1f}" + (f"，前一天 {vp:.1f}。" if vp else "。"), *M["vix"]]
+        trend_ = ""
+        if vp:
+            trend_ = "，比前一天上升，市場更緊張" if v > vp else ("，比前一天下降，緊張程度稍微緩和" if v < vp else "，和前一天差不多")
+        s["vix"].append(f"今天{lvl}{trend_}。")
 
     # 三週期燈號、趨勢樣板、大盤階段
     tr = d.get("trend") or {}
@@ -303,7 +371,7 @@ def analyze(d, day, mock=False):
     s["sum"] = [
         f"今天的籌碼訊號分數是 {score:+d}，{tone}。",
         M["score"],
-        f"明天先看下方 {a['sup']:,} 支撐和上方 {a['res']:,} 壓力守不守得住。以上是今天的學習紀錄。",
+        f"明天先看週選下方 {a['sup']:,} 支撐和上方 {a['res']:,} 壓力守不守得住。以上是今天的學習紀錄。",
     ]
     a["sent"] = s
     return a
@@ -333,9 +401,10 @@ def slide_chart(d, a, day, tmp):
     font_manager.fontManager.addfont(fp)
     plt.rcParams["font.family"] = font_manager.FontProperties(fname=fp).get_name()
     idx = d["idx_close"]
-    ks = sorted(k for k in d["oi_today"] if abs(k - idx) <= RANGE)
-    calls = [d["oi_today"][k]["call"] for k in ks]
-    puts = [d["oi_today"][k]["put"] for k in ks]
+    book = d["opt"]["week"]["today"]
+    ks = sorted(k for k in book if abs(k - idx) <= RANGE)
+    calls = [book[k]["call"] for k in ks]
+    puts = [book[k]["put"] for k in ks]
     fig, ax = plt.subplots(figsize=(12.8, 4.5), dpi=100)
     fig.patch.set_facecolor(BG)
     ax.set_facecolor(BG)
@@ -360,8 +429,32 @@ def slide_chart(d, a, day, tmp):
     p = tmp / "chart.png"
     fig.savefig(p, facecolor=BG)
     plt.close(fig)
-    im, dr = base(f"選擇權支撐壓力（{d['opt_month']}）", day, SIZE)
+    im, dr = base(f"選擇權支撐壓力｜{a['opt']['week']['label']}", day, SIZE)
     im.paste(Image.open(p).convert("RGB"), (0, 75))
+    dr.text((40, SIZE[1] - 34), f"OI 資料：{d['opt_date']:%m/%d} 盤後", font=font(18), fill=GREY)
+    return im
+
+
+def slide_sr_table(d, a, day):
+    """背景第三節的格式：週選、月選各列壓力和支撐的第一大、第二大，加口數和增減。"""
+    im, dr = base("選擇權支撐壓力（第一大、第二大）", day, SIZE)
+    dr.text((SIZE[0] - 260, 80), f"OI 資料：{d['opt_date']:%m/%d} 盤後", font=font(20), fill=GREY)
+    keys = ("week",) if a["same"] else ("week", "month")
+    y = 115
+    for key in keys:
+        o = a["opt"][key]
+        dr.text((60, y), o["label"], font=font(32, True), fill=ACCENT)
+        y += 52
+        for name, side, rows, c in (("壓力", "Call", o["res"], RED), ("支撐", "Put", o["sup"], GREEN)):
+            dr.text((80, y), name, font=font(30, True), fill=c)
+            for i, (k, oi, chg, had) in enumerate(rows):
+                x = 180 + i * 520
+                dr.text((x, y), f"{'①②'[i]} {k:,}", font=font(30, True), fill=WHITE)
+                dr.text((x + 175, y + 5), f"{side} {oi:,} 口（{lots(chg, had)}）", font=font(22), fill=GREY)
+            y += 50
+        y += 25
+    dr.text((60, y), f"範圍：壓力在指數上方 {RANGE:,} 點內，支撐在指數下方 {RANGE:,} 點內（指數 {round(d['idx_close']):,}）",
+            font=font(20), fill=GREY)
     return im
 
 
@@ -489,8 +582,9 @@ def slide_sum(d, a, day):
     dr.text((80, 120), "籌碼訊號", font=font(32), fill=GREY)
     dr.text((80, 165), tone, font=font(110, True),
             fill=RED if tone == "偏多" else GREEN if tone == "偏空" else ACCENT)
-    dr.text((640, 140), f"壓力 {a['res']:,}", font=font(52, True), fill=RED)
-    dr.text((640, 215), f"支撐 {a['sup']:,}", font=font(52, True), fill=GREEN)
+    dr.text((640, 120), "週選第一大", font=font(28), fill=GREY)
+    dr.text((640, 160), f"壓力 {a['res']:,}" if a["res"] else "壓力 —", font=font(52, True), fill=RED)
+    dr.text((640, 235), f"支撐 {a['sup']:,}" if a["sup"] else "支撐 —", font=font(52, True), fill=GREEN)
     return im
 
 
@@ -498,7 +592,7 @@ def slides(d, a, day, tmp):
     s = a["sent"]
     fi, pcvix = slide_fi(d, a, day), slide_pcvix(d, a, day)
     base_ = [(slide_price(d, a, day), s["price"]), (slide_inst(d, a, day), s["inst"]),
-            (slide_chart(d, a, day, tmp), s["sr"]),
+            (slide_sr_table(d, a, day), s["sr_num"]), (slide_chart(d, a, day, tmp), s["sr"]),
             (fi, s["fi"]), (fi, s["fi_opt"]), (pcvix, s["pc"]), (pcvix, s["vix"])]
     lights = slide_lights(d, a, day)
     out = [*base_, (lights, s["trend"])]
@@ -511,7 +605,7 @@ def slides(d, a, day, tmp):
 def meta(d, a, day):
     from ..common import BRAND
     title = (f"{BRAND} {day:%Y/%m/%d}｜加權 {round(d['idx_close']):,}（{updown(d['idx_chg'])}"
-             f"{abs(round(d['idx_chg'])):,}）支撐 {a['sup']:,} 壓力 {a['res']:,}")
+             f"{abs(round(d['idx_chg'])):,}）週選支撐 {kfmt(a['sup'])} 壓力 {kfmt(a['res'])}")
     desc = ("\n".join(sum(a["sent"].values(), []))
             + "\n\n資料來源：臺灣期貨交易所、臺灣證券交易所盤後公開資料、Yahoo Finance。\n本頻道為個人學習紀錄。")
     return title, desc
@@ -521,15 +615,23 @@ def history_row(d, a, day):
     header = ["date", "index", "index_chg", "futures", "basis", "resistance", "support",
               "fi_fut_net", "pc", "vix", "signal_score", "turnover_yi",
               "inst_foreign_yi", "inst_trust_yi", "inst_dealer_yi", "inst_total_yi",
-              "twii_month", "twii_week", "twii_day", "twii_template", "twii_stage"]
+              "twii_month", "twii_week", "twii_day", "twii_template", "twii_stage",
+              "w_code", "w_res1", "w_res2", "w_sup1", "w_sup2", "m_code", "m_res2", "m_sup2"]
 
     def r(v):
         return None if v is None else round(v)
 
+    def k0(rows):
+        return rows[0][0] if rows else None
+
     row = [f"{day:%Y-%m-%d}", round(d["idx_close"]), round(d["idx_chg"]), round(d["fut_close"]),
-           round(a["basis"]), a["res"], a["sup"], d["fi_fut_net"], d["pc"], d.get("vix"), a["score"],
+           round(a["basis"]), k0(a["opt"]["month"]["res"]), k0(a["opt"]["month"]["sup"]), d["fi_fut_net"], d["pc"], d.get("vix"), a["score"],
            r(d["turnover_yi"]), r(d.get("inst_foreign")), r(d.get("inst_trust")), r(d.get("inst_dealer")),
            r(d.get("inst_total"))]
     t = (d.get("trend") or {}).get("加權指數") or {}
     row += [t.get("month"), t.get("week"), t.get("day"), t.get("template_ok"), t.get("stage")]
+    w, m = a["opt"]["week"], a["opt"]["month"]
+    k = lambda rows, i: rows[i][0] if len(rows) > i else None  # noqa: E731
+    row += [d["opt"]["week"]["code"], k(w["res"], 0), k(w["res"], 1), k(w["sup"], 0), k(w["sup"], 1),
+            d["opt"]["month"]["code"], k(m["res"], 1), k(m["sup"], 1)]
     return HISTORY, header, row

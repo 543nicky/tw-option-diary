@@ -1,5 +1,7 @@
 """期交所盤後資料：台指期、選擇權未平倉、外資部位、P/C 比、台指 VIX。"""
+import datetime as dt
 import io
+import re
 
 import pandas as pd
 import requests
@@ -39,26 +41,49 @@ def futures(day, q):
     return {"fut_close": num(row[col(fut, "收盤價")]), "fut_chg": num(row[col(fut, "漲跌價")])}, prev_day
 
 
+def expiry(code):
+    """到期別代號 → 到期日。202612＝月選（第三個週三）、202612W2＝第 2 個週三。週五週選（F）回傳 None。"""
+    y, m = int(code[:4]), int(code[4:6])
+    if len(code) == 6:
+        n = 3
+    elif code[6] == "W":
+        n = int(code[7])
+    else:
+        return None
+    first = dt.date(y, m, 1)
+    return first + dt.timedelta(days=(2 - first.weekday()) % 7 + 7 * (n - 1))
+
+
 def option_oi(d, day, prev_day):
-    """選擇權各履約價未平倉（月合約、一般時段）→ d["oi_today"]、d["oi_prev"]、d["opt_month"]"""
+    """週選（週三到期）和月選，各履約價的 Call／Put 未平倉，今天和前一交易日。
+
+    週選＝還沒到期、最近到期的週三合約（月選結算那週就是月選本身）
+    月選＝還沒到期、最近的月合約
+    結算日當天（週三）到期的合約已經結算，跳過。
+    結果放在 d["opt"]["week"]、d["opt"]["month"]，每個有 code、expiry、today、prev。
+    """
     opt = csv("/cht/3/dlOptDataDown", {"down_type": "1", "commodity_id": "TXO", "commodity_id2": "",
                                        "queryStartDate": prev_day, "queryEndDate": fmt(day)})
     o_date, o_m, o_k, o_cp = col(opt, "交易日期"), col(opt, "到期月份"), col(opt, "履約價"), col(opt, "買賣權")
     o_oi = col(opt, "未沖銷")
-    opt = opt[(opt[col(opt, "交易時段")] == "一般") & opt[o_m].str.fullmatch(r"\d{6}")]
-    month = sorted(opt[opt[o_date] == fmt(day)][o_m].unique())[0]
-    opt = opt[opt[o_m] == month]
-    d["opt_month"] = month
+    opt = opt[opt[col(opt, "交易時段")] == "一般"].copy()
+    codes = [c for c in opt[opt[o_date] == fmt(day)][o_m].unique() if expiry(c) and expiry(c) > day]
+    if not codes:
+        raise LookupError("找不到還沒到期的選擇權合約")
+    week = min(codes, key=expiry)
+    month = min((c for c in codes if len(c) == 6), key=expiry)
 
-    def oi_table(date):
+    def table(code, date):
         rows = {}
-        for _, r in opt[opt[o_date] == date].iterrows():
+        for _, r in opt[(opt[o_m] == code) & (opt[o_date] == date)].iterrows():
             k, oi = num(r[o_k]), num(r[o_oi]) or 0
             side = "call" if "買" in r[o_cp] else "put"
             rows.setdefault(int(k), {"call": 0, "put": 0})[side] = int(oi)
         return rows
 
-    d["oi_today"], d["oi_prev"] = oi_table(fmt(day)), oi_table(prev_day)
+    d["opt"] = {key: {"code": c, "expiry": expiry(c), "today": table(c, fmt(day)), "prev": table(c, prev_day)}
+                for key, c in (("week", week), ("month", month))}
+    d["opt_date"] = day
 
 
 def foreign_futures(d, day, prev_day, q):
@@ -90,11 +115,24 @@ def pc_ratio(d, day, prev_day, q):
 
 
 def vix(d, day):
-    """台指 VIX。目前的抓法讀到的是空白（1-4 會改抓月檔）。"""
-    html = requests.get(TAIFEX + "/cht/7/vixDaily3MNew", headers=UA, timeout=60).text
-    for t in pd.read_html(io.StringIO(html)):
-        t = t.astype(str)
-        hit = t[t.iloc[:, 0].str.contains(fmt(day))]
-        if len(hit):
-            d["vix"] = num(hit.iloc[0, -1])
-            break
+    """台指 VIX：期交所月檔 log2data/YYYYMMnew.txt（Tab 分隔：日期、時間、指數、收盤前 1 分鐘平均）。
+    結果：d["vix"]＝今天、d["vix_prev"]＝前一個交易日。"""
+    def month_rows(m):
+        r = requests.get(f"{TAIFEX}/file/taifex/Dailydownload/vix/log2data/{m:%Y%m}new.txt", headers=UA, timeout=60)
+        if r.status_code != 200:
+            return []
+        out = []
+        for ln in r.content.decode("cp950", errors="ignore").splitlines():
+            parts = ln.split()
+            if len(parts) >= 3 and re.fullmatch(r"\d{8}", parts[0]):
+                out.append((dt.datetime.strptime(parts[0], "%Y%m%d").date(), num(parts[2])))
+        return out
+
+    rows = month_rows(day)
+    if not any(x < day for x, _ in rows):
+        rows = month_rows(day.replace(day=1) - dt.timedelta(days=1)) + rows
+    rows = sorted(r for r in rows if r[0] <= day)
+    if not rows or rows[-1][0] != day:
+        raise LookupError(f"VIX 月檔沒有 {day}")
+    d["vix"] = rows[-1][1]
+    d["vix_prev"] = rows[-2][1] if len(rows) > 1 else None
