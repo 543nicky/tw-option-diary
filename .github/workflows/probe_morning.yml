@@ -2,7 +2,7 @@ name: 07:00 資料源測試（階段 2-1）
 
 on:
   schedule:
-    - cron: "0 23 * * 0-4"   # 台北週一到週五 07:00（GitHub 可能晚 10～30 分鐘）。測完要刪掉這兩行
+    - cron: "20 2 * * *"   # 測試用：台北 10:20（UTC 02:20），測完改回來
   workflow_dispatch:
     inputs:
       date:
