@@ -1,0 +1,20 @@
+name: 盤中資料源測試（階段 4-1）
+
+on:
+  schedule:
+    - cron: "30 2 * * 1-5"   # 台北 10:30（GitHub 可能晚 10～30 分鐘）。測完要刪掉
+    - cron: "0 5 * * 1-5"    # 台北 13:00。測完要刪掉
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install -q requests
+      - name: 測試盤中資料源
+        run: python -u probe_intraday.py
