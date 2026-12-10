@@ -23,12 +23,14 @@ def caption(im, text):
     """在圖卡下方加一段半透明底的字幕。"""
     w, h = im.size
     dr = ImageDraw.Draw(im, "RGBA")
-    f = font(32, True)
-    lines = textwrap.wrap(text, 36 if w > h else 28)
-    box = 20 + 46 * len(lines)
-    y0 = h - 50 - box
+    portrait = h > w
+    f = font(46 if portrait else 32, True)
+    step = 64 if portrait else 46
+    lines = textwrap.wrap(text, 20 if portrait else 36)
+    box = 20 + step * len(lines)
+    y0 = 1250 if portrait else h - 50 - box  # 直式：避開 YouTube Shorts 下方的按鈕和標題
     dr.rectangle([40, y0, w - 40, y0 + box], fill=(0, 0, 0, 190))
     for i, ln in enumerate(lines):
         tw = dr.textlength(ln, font=f)
-        dr.text(((w - tw) / 2, y0 + 10 + 46 * i), ln, font=f, fill=WHITE)
+        dr.text(((w - tw) / 2, y0 + 10 + step * i), ln, font=f, fill=WHITE)
     return im

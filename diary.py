@@ -6,10 +6,10 @@
   python diary.py notify --video-url URL [--out out]
 
 --slot 決定產生哪一支影片：
-  night    ④ 22:00 當日總結（目前只有這支）
+  night    ④ 22:00 當日總結
   morning  ① 07:00 全球盤勢（階段 2）
-  open     ② 10:30 開盤快報（階段 4）
-  preclose ③ 13:00 收盤前回報（階段 4）
+  open     ② 10:30 開盤快報（直式 Shorts）
+  preclose ③ 13:00 收盤前回報（直式 Shorts）
 
 程式本體在 twdiary/ 資料夾：
   common.py   共用設定（品牌名稱、顏色、字型）
@@ -28,6 +28,7 @@ import requests
 from twdiary import history
 from twdiary.common import TZ
 from twdiary.slots import SLOTS
+from twdiary import video as V
 from twdiary.video import duration, render
 
 
@@ -41,6 +42,7 @@ def build(slot, day, out, mock=False, offline=False):
         print(f"{day} 沒有資料（休市或尚未公布），不產生影片。")
         return None
     a = m.analyze(d, day, mock=mock)
+    V.RATE = getattr(m, "TTS_RATE", V.RATE)  # Shorts 語速快一點
     video = render(m.slides(d, a, day, tmp), tmp, out / f"{slot}_{day:%Y%m%d}.mp4", offline)
     title, desc = m.meta(d, a, day)
     meta = {"slot": slot, "date": f"{day:%Y-%m-%d}", "title": title[:100], "description": desc,
@@ -48,7 +50,10 @@ def build(slot, day, out, mock=False, offline=False):
     (out / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     if not mock:
         history.save(*m.history_row(d, a, day))
-    print(f"完成：{video}（{duration(video):.0f} 秒，{video.stat().st_size / 1e6:.1f} MB）")
+    sec = duration(video)
+    print(f"完成：{video}（{sec:.0f} 秒，{video.stat().st_size / 1e6:.1f} MB）")
+    if getattr(m, "SIZE", None) and m.SIZE[1] > m.SIZE[0] and sec > 180:
+        print(f"注意：直式影片 {sec:.0f} 秒，超過 Shorts 的 3 分鐘上限，YouTube 會當成一般影片")
     return video
 
 
