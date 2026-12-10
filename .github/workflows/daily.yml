@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       slot:
-        description: "哪一支影片（night＝22:00 當日總結、morning＝07:00 全球盤勢）"
+        description: "哪一支影片（night＝22:00、morning＝07:00、open＝10:30、preclose＝13:00）"
         type: choice
-        options: [night, morning]
+        options: [night, morning, open, preclose]
         default: night
       date:
         description: "指定日期 YYYY-MM-DD（空白＝今天）"
@@ -28,6 +28,7 @@ concurrency:
 jobs:
   diary:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       SLOT: ${{ inputs.slot || 'night' }}
       DIARY_DATE: ${{ inputs.date }}
