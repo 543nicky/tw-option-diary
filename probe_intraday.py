@@ -113,26 +113,37 @@ def _():
             f"  加權 {spot} → 價差 {last - spot:+.0f} 點" if spot else "  加權現價取不到（z 是 -）")
 
 
-@test("③ MI_5MINS 今天：盤中累計成交金額（每 5 秒）有沒有")
+@test("③ MI_5MINS 今天＋MIS 加權的 m、r 欄位：m、r 是不是累計成交金額／筆數")
 def _():
+    t = mis(["tse_t00.tw"])[0]
+    out = [f"  MIS 加權 {t.get('t')}：m={t.get('m')} r={t.get('r')}"]
     j = twse("afterTrading/MI_5MINS", date=TODAY.strftime("%Y%m%d"))
     data = j.get("data") or []
     if not data:
-        raise LookupError(f"stat={j.get('stat')}，今天沒有資料（可能盤後才公布）")
-    return f"  欄位 {j.get('fields')}\n  筆數 {len(data)}；第一筆 {data[0]}\n  最後一筆 {data[-1]}"
+        out.append(f"  MI_5MINS 今天：stat={j.get('stat')}（盤中沒有，收盤後才公布）")
+        return "\n".join(out)
+    out.append(f"  欄位 {j.get('fields')}，筆數 {len(data)}")
+    for hm in ("11:04:05", t.get("t") or "13:30:00"):
+        at = [r for r in data if r[0] <= hm]
+        if at:
+            out.append(f"  {hm} 對應列：{at[-1]}")
+    out.append(f"  最後一筆：{data[-1]}")
+    return "\n".join(out)
 
 
 @test("④ MI_5MINS 前 5 個交易日：同一時間的累計成交金額（推估全日量用）")
 def _():
     hm = NOW.strftime("%H:%M:%S")
     out = []
+    if NOW.hour >= 14:
+        hm = "11:04:05"  # 收盤後執行時，改看 12/10 第一次測試的時間點
     for d, full in DAYS[-5:]:
         data = twse("afterTrading/MI_5MINS", date=d.strftime("%Y%m%d")).get("data") or []
         at = [r for r in data if r[0] <= hm]
         if not at:
             out.append(f"  {d:%m/%d}: 沒有資料")
             continue
-        v = num(at[-1][-1]) / 1e8
+        v = num(at[-1][-1]) / 100  # 百萬元 → 億元
         out.append(f"  {d:%m/%d} {at[-1][0]} 累計 {v:,.0f} 億／全日 {full:,.0f} 億（占 {v / full:.0%}）")
         time.sleep(2)
     return "\n".join(out)
@@ -218,6 +229,27 @@ def _():
                    f"前收 {m.get('chartPreviousClose')}，regularMarketTime {tpe(m.get('regularMarketTime', 0))}")
     j = S.get("https://query1.finance.yahoo.com/v7/finance/quote", params={"symbols": "TSM,NVDA"}, timeout=30)
     out.append(f"  v7 quote（overnight 欄位）：HTTP {j.status_code} {j.text[:300]}")
+    return "\n".join(out)
+
+
+@test("⑨ MIS 類股指數代號（tse_t01～t45）：盤中類股輪動")
+def _():
+    rows = mis([f"tse_t{i:02d}.tw" for i in range(1, 46)])
+    out = [f"  {r.get('c')} {r.get('n')}: 現 {r.get('z')} 昨收 {r.get('y')}" for r in rows]
+    rows2 = mis(["tse_t011.tw", "tse_t013.tw", "tse_t017.tw", "tse_t024.tw", "tse_t028.tw", "tse_IX0010.tw"])
+    out += [f"  （其他格式）{r.get('c')} {r.get('n')}: 現 {r.get('z')}" for r in rows2]
+    return f"  找到 {len(rows) + len(rows2)} 個\n" + "\n".join(out)
+
+
+@test("⑩ Nasdaq 報價 API：台積電 ADR、輝達的美股夜盤（overnight）價格")
+def _():
+    out = []
+    for s_ in ("TSM", "NVDA"):
+        j = S.get(f"https://api.nasdaq.com/api/quote/{s_}/info", params={"assetclass": "stocks"},
+                  headers={"Accept": "application/json", "Origin": "https://www.nasdaq.com",
+                           "Referer": "https://www.nasdaq.com/"}, timeout=30).json().get("data") or {}
+        out.append(f"  {s_}: marketStatus={j.get('marketStatus')}\n    primary={json.dumps(j.get('primaryData'), ensure_ascii=False)[:400]}"
+                   f"\n    secondary={json.dumps(j.get('secondaryData'), ensure_ascii=False)[:400]}")
     return "\n".join(out)
 
 
